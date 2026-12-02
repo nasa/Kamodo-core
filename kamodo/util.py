@@ -37,75 +37,108 @@ from sympy.physics.units.quantities import Quantity
 from sympy.physics.units.systems.si import dimsys_SI
 from sympy.physics.units import convert_to
 from sympy.utilities.autowrap import ufuncify
-from sympy.parsing.sympy_parser import parse_expr, standard_transformations
+from sympy.parsing.sympy_parser import parse_expr, standard_transformations, convert_xor
 import ast
 
-def validate_ast(expr_str):
-    """AST whitelist to prevent RCE by rejecting dangerous nodes."""
+# Explicit allowlist of safe mathematical functions/constants exposed to SymPy parsing
+SAFE_SYMPY_FUNCS = {
+    name: getattr(sympy, name)
+    for name in (
+        'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
+        'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+        'exp', 'log', 'ln', 'sqrt', 'Abs', 'abs', 'sign',
+        'floor', 'ceiling', 'Max', 'Min', 'Mod',
+        'pi', 'E', 'I', 'oo', 'nan',
+        'Symbol', 'Function', 'Integer', 'Float', 'Rational',
+        'Add', 'Mul', 'Pow', 'Tuple', 'Eq'
+    )
+    if hasattr(sympy, name)
+}
+
+DANGEROUS_NAMES = {
+    'exec', 'eval', 'compile', 'open', 'getattr', 'setattr', 'delattr',
+    'globals', 'locals', 'vars', 'dir', 'type', 'object', 'super',
+    'breakpoint', 'input', 'help', 'exit', 'quit', '__import__'
+}
+
+def validate_ast(expr_str, allowed_callables=None):
+    """AST whitelist to prevent RCE by rejecting dangerous nodes, strings, and calls."""
     if not isinstance(expr_str, str):
         return
-    
+
     try:
         tree = ast.parse(expr_str, mode='eval')
-    except SyntaxError:
-        return # Let standard SymPy parsing handle syntax errors naturally
+    except SyntaxError as e:
+        raise ValueError(f"Security Error: Invalid expression syntax: {e}") from e
 
-    # Whitelist of allowed nodes: Names, Constants, and basic math operations[cite: 1]
     allowed_nodes = (
         ast.Expression, ast.Name, ast.Load,
-        ast.Constant, getattr(ast, 'Num', type(None)), getattr(ast, 'Str', type(None)), getattr(ast, 'NameConstant', type(None)),
+        ast.Constant,
         ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop, ast.cmpop,
         ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
         ast.UAdd, ast.USub, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
         ast.Call, ast.Tuple, ast.List
     )
 
+    allowed_funcs = set(SAFE_SYMPY_FUNCS.keys())
+    if allowed_callables:
+        allowed_funcs.update(str(k) for k in allowed_callables)
+
     for node in ast.walk(tree):
         if not isinstance(node, allowed_nodes):
             raise ValueError(f"Security Error: Disallowed AST node type '{type(node).__name__}'.")
-        
-        # Deny Attribute access outright to prevent module traversal[cite: 1]
-        if isinstance(node, ast.Attribute):
-            raise ValueError("Security Error: Attribute access is not allowed.")
-            
-        # Restrict Calls to simple Name targets only (no chaining or attributes)[cite: 1]
-        if isinstance(node, ast.Call) and not isinstance(node.func, ast.Name):
-            raise ValueError("Security Error: Only direct function calls are allowed.")
 
-def safe_sympify(expr, local_dict=None):
-    """Safely converts strings, expressions, or objects into SymPy objects."""
+        # Reject string/bytes literals (math expressions should only contain numeric constants)
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, complex)):
+            raise ValueError(f"Security Error: Disallowed constant type '{type(node.value).__name__}'.")
+
+        # Reject private/dunder names and dangerous builtins
+        if isinstance(node, ast.Name):
+            if node.id.startswith('_') or node.id in DANGEROUS_NAMES:
+                raise ValueError(f"Security Error: Disallowed identifier '{node.id}'.")
+
+        # Restrict Calls to explicitly allowed math functions or registered model symbols
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise ValueError("Security Error: Only direct function calls are allowed.")
+            if node.func.id not in allowed_funcs:
+                raise ValueError(f"Security Error: Disallowed function call '{node.func.id}'.")
+
+
+def safe_sympify(expr, local_dict=None, evaluate=True):
+    """Safely converts strings, expressions, or objects into SymPy objects without eval() bypasses."""
     if expr is None:
         return None
-        
-    # Sanitize locals dictionary if provided
+
     clean_locals = {}
     if local_dict:
         for k, v in local_dict.items():
             clean_locals[k] = Symbol(v) if isinstance(v, str) else v
 
-    # Parse string inputs safely without implicit multiplication
     if isinstance(expr, str):
-        # Apply AST Whitelist
-        validate_ast(expr)
-        
-        # Strip __builtins__ as defense in depth
-        safe_globals = {'__builtins__': {}}
-        
-        # Apply standard transformations only
-        transformations = standard_transformations
-        try:
-            return parse_expr(expr, local_dict=clean_locals, global_dict=safe_globals, transformations=transformations)
-        except Exception:
-            pass
+        # Validate AST against safe math functions + registered local symbols
+        validate_ast(expr, allowed_callables=clean_locals.keys())
 
-    # Convert existing objects/expressions safely
+        # Strip __builtins__ and expose ONLY safe SymPy math symbols/functions
+        safe_globals = {'__builtins__': {}}
+        safe_globals.update(SAFE_SYMPY_FUNCS)
+
+        # Never fall through to sympy.sympify() for strings
+        return parse_expr(
+            expr,
+            local_dict=clean_locals,
+            global_dict=safe_globals,
+            transformations=standard_transformations + (convert_xor,),
+            evaluate=evaluate,
+        )
+
+    # Non-string SymPy/Python numeric objects only
     try:
-        return sympify(expr, locals=clean_locals)
+        return sympify(expr, locals=clean_locals, evaluate=evaluate)
     except SympifyError:
         if hasattr(expr, '__name__'):
             return Symbol(expr.__name__)
         return Symbol(str(expr))
-
 
 def get_unit_quantity(name, base, scale_factor, abbrev=None, unit_system='SI'):
     '''Define a unit in terms of a base unit'''
@@ -122,7 +155,6 @@ def get_unit_quantity(name, base, scale_factor, abbrev=None, unit_system='SI'):
         unit.set_scale_factor(scale_factor * base_unit, unit_system=unit_system)
 
     return unit
-
 
 unit_subs = dict(
     nT=get_unit_quantity('nanotesla', 'tesla', .000000001, 'nT', 'SI'),

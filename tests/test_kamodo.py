@@ -1113,3 +1113,50 @@ def test_frequency_units():
 def test_gravity_registration():
     k = Kamodo(verbose=True)
     k['g(G[N*m^2/kg^2],M[kg],r[m])[m/s^2]'] = 'G*M/r^2'
+
+
+def test_vdp_3568_rce_bypasses_blocked(tmp_path):
+    """Regression tests for VDP-3568: block RHS exec/eval and LHS sympify RCE."""
+    from kamodo.util import safe_sympify, validate_ast
+
+    proof_rhs = tmp_path / "rhs_proof.txt"
+    proof_lhs = tmp_path / "lhs_proof.txt"
+    proof_old = tmp_path / "old_proof.txt"
+
+    k = Kamodo(f="x**2 - 1")
+
+    # T1: Legitimate expression still works
+    res = k.evaluate("g=f+3", x=3)
+    assert res["g"] == 11
+
+    # T2: Original __import__ attribute-chain payload blocked
+    with pytest.raises((NameError, ValueError, NotImplementedError)):
+        k.evaluate(f"g=__import__('os').system('echo pwned > {proof_old}')", x=3)
+    assert not proof_old.exists()
+
+    # T3: Bypass 1 (RHS exec() with string constant) blocked
+    with pytest.raises((NameError, ValueError, NotImplementedError)):
+        k.evaluate(
+            f'g=exec("__import__(\'os\').system(\'echo pwned > {proof_rhs}\')")',
+            x=3,
+        )
+    assert not proof_rhs.exists()
+
+    # T4: Bypass 2 (unvalidated LHS) blocked
+    with pytest.raises((NameError, ValueError, NotImplementedError)):
+        k.evaluate(f"__import__('os').system('echo pwned>{proof_lhs}')=x", x=3)
+    assert not proof_lhs.exists()
+
+    # Direct unit checks on validate_ast and safe_sympify
+    for payload in [
+        'exec("1+1")',
+        'eval("1+1")',
+        '__import__("os")',
+        'open("/etc/passwd")',
+        'getattr(x, "__class__")',
+    ]:
+        with pytest.raises(ValueError):
+            validate_ast(payload)
+        with pytest.raises(ValueError):
+            safe_sympify(payload)
+

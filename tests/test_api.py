@@ -83,3 +83,44 @@ def test_json_mimetype_responses(client):
     data = json.loads(response.data.decode('utf-8'))
     assert 'x' in data
 
+def test_evaluate_endpoint_blocks_rce(tmp_path):
+    """Verify /api/<model>/evaluate blocks VDP-3568 RCE payloads."""
+    from flask import Flask
+    from flask_restful import Api
+    from kamodo import Kamodo
+
+    test_app = Flask(__name__)
+    test_app.config["TESTING"] = True
+    rest_api = Api(test_app)
+
+    test_model = Kamodo(f="x**2 - 1")
+    api.register_endpoints(rest_api, "sec_model", test_model, "/api")
+
+    with test_app.test_client() as test_client:
+        # T1: Legitimate evaluation succeeds
+        resp = test_client.get(
+            "/api/sec_model/evaluate",
+            query_string={"variable": "g=f+3", "x": "[3]"},
+            content_type="application/json",
+            data="{}",
+        )
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["g"] == [11]
+
+        # T2, T3, T4: Malicious payloads are rejected with 400 and create no files
+        proof = tmp_path / "api_rce_proof.txt"
+        payloads = [
+            f"g=__import__('os').system('echo pwned > {proof}')",
+            f'g=exec("__import__(\'os\').system(\'echo pwned > {proof}\')")',
+            f"__import__('os').system('echo pwned>{proof}')=x",
+        ]
+        for payload in payloads:
+            resp = test_client.get(
+                "/api/sec_model/evaluate",
+                query_string={"variable": payload, "x": "[3]"},
+                content_type="application/json",
+                data="{}",
+            )
+            assert resp.status_code == 400
+            assert not proof.exists()
+

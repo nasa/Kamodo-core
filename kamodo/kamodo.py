@@ -66,25 +66,16 @@ _clash['deg'] = Symbol('deg')
 def parse_expr(*args, **kwargs):
     """Safely converts string/object inputs using safe_sympify while preserving function syntax."""
     try:
-        # Intercept and map locals/local_dict kwargs for compatibility
         local_dict = kwargs.pop('locals', kwargs.pop('local_dict', None))
-        
-        expr_str = args[0] if (args and isinstance(args[0], str)) else ""
-        
-        # Apply AST whitelist before any parsing logic is executed
-        if expr_str:
-            validate_ast(expr_str)
-            
-        # Dynamically build clean_locals based on how the token is used in the string
+        expr = args[0] if args else None
+        expr_str = expr if isinstance(expr, str) else ""
+
         clean_locals = {}
         if local_dict:
             for k, v in local_dict.items():
                 if isinstance(k, str):
                     if hasattr(v, 'exec_module'):  # Skip imported modules
                         continue
-                    
-                    # If the token is followed by a parenthesis, SymPy AST needs a Function class.
-                    # Otherwise, it needs a Symbol to support algebraic operators like '+' and '/'.
                     if expr_str and re.search(r'\b' + re.escape(k) + r'\s*\(', expr_str):
                         clean_locals[k] = sympy.Function(k)
                     else:
@@ -93,12 +84,9 @@ def parse_expr(*args, **kwargs):
                     clean_locals[k] = v
 
         if expr_str:
-            # If parsing a function call/signature like 'f(x)', fallback to standard sympify/evaluate=False
-            if '(' in expr_str and ')' in expr_str:
-                return sympy.sympify(expr_str, locals=clean_locals, evaluate=False)
-        
-        # Otherwise, use safe_sympify for standard math expressions (RHS formulas)
-        expr = args[0] if args else None
+            evaluate = not ('(' in expr_str and ')' in expr_str)
+            return safe_sympify(expr_str, local_dict=clean_locals, evaluate=evaluate)
+
         return safe_sympify(expr, local_dict=clean_locals)
     except Exception as e:
         raise NameError('cannot parse {}, {}'.format(args, kwargs)) from e
@@ -374,8 +362,7 @@ def extract_units(func_str):
 def expr_to_symbol(expr, args):
     """f,args -> f(args) of class function, f(x) -> f(x)"""
     if type(expr) == Symbol:
-        return parse_expr(str(expr) + str(args))
-        # return symbols(str(expr), cls = Function)
+        return Function(str(expr))(*args)
     else:
         return expr
 
@@ -388,23 +375,27 @@ def parse_lhs(lhs, local_dict, verbose):
     if lhs in reserved_names:
         raise NameError('{} is a reserved name'.format(lhs))
     
-    # Sanitize local_dict for LHS parsing
     clean_locals = {}
     if local_dict:
         for k, v in local_dict.items():
             if isinstance(k, str):
                 if hasattr(v, 'exec_module'):  # Skip imported modules
                     continue
-                
-                # Dynamically determine if the token is acting as a Function or a Symbol in the LHS string
                 if re.search(r'\b' + re.escape(k) + r'\s*\(', lhs):
                     clean_locals[k] = sympy.Function(k)
                 else:
                     clean_locals[k] = sympy.Symbol(k)
 
-    parsed = sympy.sympify(lhs, locals=clean_locals, evaluate=False)
+    # Allow defining a new function signature on the LHS like 'g(x, y)'
+    func_match = re.match(r'^([A-Za-z][A-Za-z0-9_]*)\s*\(', lhs)
+    if func_match:
+        func_name = func_match.group(1)
+        if func_name not in clean_locals:
+            clean_locals[func_name] = sympy.Function(func_name)
+
+    # Use safe_sympify instead of raw sympy.sympify
+    parsed = safe_sympify(lhs, local_dict=clean_locals, evaluate=False)
     
-    # If lhs was a single name like 'f', ensure parsed is a Symbol, not a Function class
     if isinstance(parsed, type) and issubclass(parsed, sympy.Function):
         parsed = sympy.Symbol(parsed.__name__)
 
@@ -562,7 +553,7 @@ class Kamodo(UserDict):
             free_symbols_ = tuple(free_symbols)
             if len(free_symbols) == 1:
                 # try:
-                symbol = parse_expr(str(type(symbol)) + str(free_symbols_))
+                symbol = Function(str(type(symbol)))(*free_symbols_)
                 # except:
                 #     raise NotImplementedError('cannot parse', str(type(symbol)) + str(free_symbols_))
             else:
@@ -579,7 +570,7 @@ class Kamodo(UserDict):
                         print('replacing {} with {}'.format(
                             symbol, str(type(symbol)) + str(free_symbols_)))
                     # try:
-                    symbol = parse_expr(str(type(symbol)) + str(free_symbols_))
+                    symbol = Function(str(type(symbol)))(*free_symbols_)
                     # except:
                     #     raise NotImplementedError('cannot parse', str(type(symbol)) + str(free_symbols_))
 
@@ -619,7 +610,13 @@ class Kamodo(UserDict):
             if key != lhs:
                 arg_units[parse_expr(key)] = get_unit(value)
 
-        lhs_expr = parse_expr(lhs)
+        lhs_locals = {}
+        func_match = re.match(r'^([A-Za-z][A-Za-z0-9_]*)\s*\(', lhs)
+        if func_match:
+            func_name = func_match.group(1)
+            lhs_locals[func_name] = Function(func_name)
+        lhs_expr = parse_expr(lhs, local_dict=lhs_locals)
+
         func_units = lhs_expr.subs(arg_units)
         self.unit_registry[lhs_expr] = func_units
         output_units = unit_dict[lhs]

@@ -60,7 +60,7 @@ def main():
     conf_path = 'conf/kamodo.yaml'
     if not path.exists(conf_path):
         print(f"Warning: Configuration file {conf_path} not found.")
-        cfg = {'flask': {'host': '0.0.0.0', 'port': 5000}, 'models': {}}
+        cfg = {'flask': {'host': '127.0.0.1', 'port': 5000}, 'models': {}}
     else:
         with open(conf_path, 'r') as f:
             cfg = yaml.safe_load(f)
@@ -251,7 +251,7 @@ def main():
 
     flask_cfg = cfg.get('flask', {})
     try:
-        app.run(host=flask_cfg.get('host', '0.0.0.0'), port=flask_cfg.get('port', 5000))
+        app.run(host=flask_cfg.get('host', '127.0.0.1'), port=flask_cfg.get('port', 5000))
     except OSError as m:
         print('cannot start with configuration', flask_cfg)
         raise
@@ -527,8 +527,8 @@ def get_evaluate_resource(model_name, model):
 
             try:
                 result = model.evaluate(variable=variable_name, **args)
-            except SyntaxError as m:
-                return {'message': '{}'.format(m)}
+            except (SyntaxError, ValueError, NameError, NotImplementedError) as m:
+                return {'message': 'Invalid expression'}, 400
 
             return {k_: v_.tolist() for k_, v_ in result.items()}
 
